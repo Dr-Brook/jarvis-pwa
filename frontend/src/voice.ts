@@ -4,6 +4,11 @@
  * Web Speech API for dictation (speech-to-text) — fallback mode.
  * MicRecorder for raw audio capture — backend Whisper transcription mode.
  *
+ * Key iOS PWA fixes:
+ * - Persistent Audio element (gesture permission persists across plays)
+ * - AudioContext reuse (never close between recordings)
+ * - Explicit unlock flow on first user gesture
+ *
  * Built from CLAUDE.md by RJ - https://itsbrook.com
  */
 
@@ -38,7 +43,12 @@ export class VoicePipeline {
     }
     // iOS Safari requires resume() after user gesture
     if (this.audioContext.state === 'suspended') {
-      await this.audioContext.resume();
+      try {
+        await this.audioContext.resume();
+      } catch (e) {
+        console.warn('[Voice] AudioContext resume failed on init:', e);
+        // Don't throw — will retry on user gesture
+      }
     }
     if (!this.gainNode) {
       this.gainNode = this.audioContext.createGain();
@@ -57,6 +67,8 @@ export class VoicePipeline {
   private audioElement: HTMLAudioElement;
   private audioUnlocked = false;
   private currentBlobUrl: string | null = null;
+  private playRetries = 0;
+  private maxPlayRetries = 3;
 
   constructor() {
     // Create persistent Audio element at init time — never destroy it
@@ -155,26 +167,44 @@ export class VoicePipeline {
       }
 
       return new Promise<void>((resolve) => {
-        this.audioElement.onended = () => {
+        let resolved = false;
+        const done = () => {
+          if (resolved) return;
+          resolved = true;
           this.isPlaying = false;
+        };
+
+        this.audioElement.onended = () => {
+          done();
           resolve();
         };
         this.audioElement.onerror = (e) => {
           console.error('[Voice] Audio element error:', e);
-          this.isPlaying = false;
+          done();
           resolve();
         };
 
-        this.audioElement.play().then(() => {
-          this.isPlaying = true;
-        }).catch((err) => {
-          console.error('[Voice] play() failed:', err);
-          // iOS Safari may reject play() if not unlocked yet
-          // Mark as not unlocked so next user gesture retries
-          this.audioUnlocked = false;
-          this.isPlaying = false;
-          resolve();
-        });
+        // iOS PWA: play() can fail if not unlocked. Retry up to maxPlayRetries times.
+        const attemptPlay = (retriesLeft: number) => {
+          this.audioElement.play().then(() => {
+            this.isPlaying = true;
+            this.audioUnlocked = true;
+            this.playRetries = 0;
+          }).catch((err) => {
+            console.warn(`[Voice] play() failed (retries left: ${retriesLeft}):`, err);
+            if (retriesLeft > 0 && !this.interruptRequested) {
+              // Short delay before retry — sometimes iOS needs a moment
+              setTimeout(() => attemptPlay(retriesLeft - 1), 150);
+            } else {
+              // Exhausted retries or interrupted
+              this.audioUnlocked = false;
+              done();
+              resolve();
+            }
+          });
+        };
+
+        attemptPlay(this.maxPlayRetries);
       });
     } catch (e) {
       console.error('[Voice] Playback error:', e);
@@ -294,10 +324,10 @@ export class VoicePipeline {
     this.stopMicCapture();
     this.stopBackendSTT();
     // DON'T close AudioContext on iOS PWA — it breaks subsequent audio
-    // The AudioContext and persistent Audio element should outlive any single session
+    // Just suspend it. The persistent Audio element should outlive any single session.
     if (this.audioContext) {
-      try { this.audioContext.close(); } catch {}
-      this.audioContext = null;
+      try { this.audioContext.suspend(); } catch {}
+      // Don't null it — keep it for reuse
     }
   }
 
@@ -323,6 +353,17 @@ export class VoicePipeline {
       this.micRecorder = new MicRecorder();
     }
     this.onAudioChunk = onAudioChunk;
+
+    // Ensure AudioContext is running before mic capture
+    // iOS PWA: AudioContext starts suspended, must resume on user gesture
+    if (this.audioContext && this.audioContext.state === 'suspended') {
+      try {
+        await this.audioContext.resume();
+      } catch (e) {
+        console.warn('[Voice] AudioContext resume failed before STT:', e);
+      }
+    }
+
     await this.micRecorder.start(
       (data) => {
         if (this.onAudioChunk) this.onAudioChunk(data);

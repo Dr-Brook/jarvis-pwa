@@ -234,7 +234,7 @@ class JarvisApp {
       const host = window.location.host;
       // If accessing via Caddy proxy (no port or standard port), use same origin
       // If direct access (port 3002), point to backend port 8444
-      const isDirect = window.location.port === '3002' || window.location.port === '5173';
+      const isDirect = window.location.port === '3002' || window.location.port === '3003' || window.location.port === '5173';
       const weatherUrl = isDirect
         ? `http://${window.location.hostname}:8444/weather`
         : `${proto}//${host}/weather`;
@@ -258,7 +258,7 @@ class JarvisApp {
 
   private async fetchNews(): Promise<void> {
     try {
-      const isDirect = window.location.port === '3002' || window.location.port === '5173';
+      const isDirect = window.location.port === '3002' || window.location.port === '3003' || window.location.port === '5173';
       const newsUrl = isDirect
         ? `http://${window.location.hostname}:8444/news`
         : `${window.location.protocol}//${window.location.host}/news`;
@@ -533,29 +533,36 @@ class JarvisApp {
       this.setState('listening');
       (this.micButton as HTMLElement).classList.add('active');
 
+      // Show listening state immediately
+      this.transcript.innerHTML = '<span class="user-text">LISTENING... (tap again to send)</span>';
+
       // Start audio stream
       this.ws.startAudioStream();
 
-      let chunkCount = 0;
-      await this.voice.startBackendSTT(
-        (data) => {
-          if (this.state === 'speaking') return;
-          this.ws.sendAudioChunk(data);
-          chunkCount++;
-        },
-        (level) => {
-          this.orb.setEnergy(Math.max(0.2, level));
-        },
-        (err) => {
-          console.error('[JARVIS] Backend STT error:', err);
-          this.isListening = false;
-          (this.micButton as HTMLElement).classList.remove('active');
-          this.setState('idle');
-          this.transcript.innerHTML = '<span class="error-text">VOICE INPUT FAILED — TYPE BELOW</span>';
-        }
-      );
-
-      this.transcript.innerHTML = '<span class="user-text">LISTENING...</span>';
+      try {
+        await this.voice.startBackendSTT(
+          (data) => {
+            if (this.state === 'speaking') return;
+            this.ws.sendAudioChunk(data);
+          },
+          (level) => {
+            this.orb.setEnergy(Math.max(0.2, level));
+          },
+          (err) => {
+            console.error('[JARVIS] Backend STT error:', err);
+            this.isListening = false;
+            (this.micButton as HTMLElement).classList.remove('active');
+            this.setState('idle');
+            this.transcript.innerHTML = '<span class="error-text">VOICE INPUT FAILED — TYPE BELOW</span>';
+          }
+        );
+      } catch (e) {
+        console.error('[JARVIS] Failed to start backend STT:', e);
+        this.isListening = false;
+        (this.micButton as HTMLElement).classList.remove('active');
+        this.setState('idle');
+        this.transcript.innerHTML = '<span class="error-text">MIC FAILED — TYPE BELOW</span>';
+      }
       return;
     }
 
@@ -578,8 +585,34 @@ class JarvisApp {
     (this.micButton as HTMLElement).classList.add('active');
 
     let finalText = '';
+    let hasReceivedResult = false;
+    let dictationTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    // Set a timeout — if no speech result in 8 seconds, treat as failure
+    // This prevents the "stuck on listening" bug on some browsers
+    dictationTimeout = setTimeout(() => {
+      if (!hasReceivedResult && this.isListening) {
+        console.warn('[JARVIS] Dictation timed out with no results — falling back');
+        this.voice.stopDictation();
+        this.isListening = false;
+        (this.micButton as HTMLElement).classList.remove('active');
+        // Try backend STT as fallback
+        if (VoicePipeline.hasBackendSTT()) {
+          this.startBackendSTTFallback();
+        } else {
+          this.setState('idle');
+          this.transcript.innerHTML = '<span class="error-text">NO SPEECH DETECTED — TRY AGAIN</span>';
+        }
+      }
+    }, 8000);
+
     this.voice.startDictation(
       (text, isFinal) => {
+        hasReceivedResult = true;
+        if (dictationTimeout) {
+          clearTimeout(dictationTimeout);
+          dictationTimeout = null;
+        }
         if (isFinal) {
           finalText += (finalText ? ' ' : '') + text;
           this.transcript.innerHTML = `<span class="user-text">${this.escapeHtml(finalText)}</span>`;
@@ -588,22 +621,81 @@ class JarvisApp {
         }
       },
       () => {
+        if (dictationTimeout) {
+          clearTimeout(dictationTimeout);
+          dictationTimeout = null;
+        }
         this.isListening = false;
         (this.micButton as HTMLElement).classList.remove('active');
         if (finalText.trim()) {
           this.ws.sendTranscript(finalText.trim());
+        } else if (!hasReceivedResult) {
+          // No speech detected — try backend STT fallback
+          if (VoicePipeline.hasBackendSTT()) {
+            this.startBackendSTTFallback();
+          } else {
+            this.setState('idle');
+          }
         } else {
           this.setState('idle');
         }
       },
       (err) => {
+        if (dictationTimeout) {
+          clearTimeout(dictationTimeout);
+          dictationTimeout = null;
+        }
         console.error('[JARVIS] Dictation error:', err);
         this.isListening = false;
         (this.micButton as HTMLElement).classList.remove('active');
-        this.setState('idle');
-        this.transcript.innerHTML = '';
+        // On no-speech or network errors, try backend STT
+        if ((err === 'no-speech' || err === 'network') && VoicePipeline.hasBackendSTT()) {
+          this.startBackendSTTFallback();
+        } else {
+          this.setState('idle');
+          this.transcript.innerHTML = '';
+        }
       }
     );
+  }
+
+  /**
+   * Fallback to backend Whisper STT when dictation fails.
+   */
+  private async startBackendSTTFallback(): Promise<void> {
+    if (!VoicePipeline.hasBackendSTT()) return;
+    
+    this.isListening = true;
+    this.setState('listening');
+    (this.micButton as HTMLElement).classList.add('active');
+    this.transcript.innerHTML = '<span class="user-text">LISTENING... (tap again to send)</span>';
+
+    this.ws.startAudioStream();
+
+    try {
+      await this.voice.startBackendSTT(
+        (data) => {
+          if (this.state === 'speaking') return;
+          this.ws.sendAudioChunk(data);
+        },
+        (level) => {
+          this.orb.setEnergy(Math.max(0.2, level));
+        },
+        (err) => {
+          console.error('[JARVIS] Backend STT error:', err);
+          this.isListening = false;
+          (this.micButton as HTMLElement).classList.remove('active');
+          this.setState('idle');
+          this.transcript.innerHTML = '<span class="error-text">VOICE INPUT FAILED — TYPE BELOW</span>';
+        }
+      );
+    } catch (e) {
+      console.error('[JARVIS] Backend STT fallback failed:', e);
+      this.isListening = false;
+      (this.micButton as HTMLElement).classList.remove('active');
+      this.setState('idle');
+      this.transcript.innerHTML = '<span class="error-text">MIC FAILED — TYPE BELOW</span>';
+    }
   }
 
   private stopListening(): void {
@@ -656,6 +748,8 @@ class JarvisApp {
   private onMessage(msg: any): void {
     if (msg.type === 'text_chunk') {
       this.currentResponse += msg.text;
+      // Show partial text response as it streams in
+      this.transcript.innerHTML = `<span class="jarvis-text">${this.escapeHtml(this.currentResponse)}</span>`;
     } else if (msg.type === 'error') {
       this.transcript.innerHTML = `<span class="error-text">${this.escapeHtml(msg.message)}</span>`;
       this.setState('error');
@@ -666,6 +760,10 @@ class JarvisApp {
 
   private async onAudio(data: ArrayBuffer): Promise<void> {
     try {
+      // Display the full text response while audio plays
+      if (this.currentResponse) {
+        this.transcript.innerHTML = `<span class="jarvis-text">${this.escapeHtml(this.currentResponse)}</span>`;
+      }
       await this.voice.playAudio(data);
     } catch (e) {
       console.error('[JARVIS] Audio playback error:', e);
@@ -901,12 +999,14 @@ function unlockAudioContext(): void {
   const unlock = () => {
     const ctx = (window as any).__jarvisAudioContext;
     if (ctx && ctx.state === 'suspended') {
-      ctx.resume();
+      ctx.resume().then(() => {
+        console.log('[JARVIS] AudioContext unlocked via user gesture');
+      }).catch(() => {});
     }
     // Also unlock the persistent Audio element if available
     const audioEl = (window as any).__jarvisAudioElement as HTMLAudioElement | undefined;
     if (audioEl && audioEl.paused) {
-      // Play a silent source to register the gesture
+      // Play a tiny silent sound to register the gesture
       const silentBlob = new Blob([new Uint8Array([0,0,0,0,0,0,0,0])], { type: 'audio/wav' });
       const silentUrl = URL.createObjectURL(silentBlob);
       audioEl.src = silentUrl;
@@ -920,7 +1020,7 @@ function unlockAudioContext(): void {
         URL.revokeObjectURL(silentUrl);
       });
     }
-    // Remove listeners after first interaction
+    // Remove listeners after first successful interaction
     document.removeEventListener('touchstart', unlock);
     document.removeEventListener('touchend', unlock);
     document.removeEventListener('click', unlock);

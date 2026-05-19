@@ -365,12 +365,35 @@ class JarvisApp {
     `;
   }
 
+  private audioUnlocked = false;
+
+  private async unlockAudio(): Promise<void> {
+    if (this.audioUnlocked) return;
+    try {
+      // Create a silent Audio element and play it to unlock iOS audio
+      const silentBlob = new Blob([new Uint8Array([0,0,0,0])], { type: 'audio/wav' });
+      const silentUrl = URL.createObjectURL(silentBlob);
+      const silentAudio = new Audio(silentUrl);
+      silentAudio.volume = 0;
+      await silentAudio.play();
+      silentAudio.pause();
+      silentAudio.src = '';
+      URL.revokeObjectURL(silentUrl);
+      this.audioUnlocked = true;
+      console.log('[JARVIS] Audio unlocked');
+    } catch (e) {
+      console.warn('[JARVIS] Audio unlock failed:', e);
+    }
+  }
+
   // ===== UI Setup =====
 
   private setupUI(): void {
     // Mic button — tap to dictate
     this.micButton.addEventListener('click', () => {
-      // Unlock AudioContext on user gesture (iOS Safari)
+      // Unlock audio on iOS Safari PWA
+      this.unlockAudio();
+      // Unlock AudioContext on user gesture (iOS Safari PWA)
       if (this.voice['audioContext']?.state === 'suspended') {
         this.voice['audioContext'].resume();
       }
@@ -481,13 +504,26 @@ class JarvisApp {
   // ---- Mic Handling ----
 
   private async startListening(): Promise<void> {
-    if (this.state === 'speaking' || this.state === 'thinking') {
+    // Always allow interrupt if stuck in any active state
+    if (this.state === 'speaking' || this.state === 'thinking' || this.state === 'listening') {
       this.interrupt();
       return;
     }
 
+    // Resume AudioContext on user gesture (iOS Safari PWA requires this)
+    try {
+      if (this.voice['audioContext']?.state === 'suspended') {
+        await this.voice['audioContext'].resume();
+      }
+    } catch {}
+
     // Priority: Web Speech API dictation first (instant text → fast response)
-    if (VoicePipeline.hasDictation()) {
+    // But skip on iOS PWA standalone mode where SpeechRecognition is broken
+    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || 
+      (window.navigator as any).standalone === true;
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+    
+    if (VoicePipeline.hasDictation() && !(isStandalone && isIOS)) {
       this.startDictation();
       return;
     }
@@ -589,6 +625,13 @@ class JarvisApp {
   private interrupt(): void {
     this.ws.sendInterrupt();
     this.voice.interrupt();
+    // Stop any active mic recording
+    if (this.voice.backendSTTActive) {
+      this.voice.stopBackendSTT();
+      this.ws.endAudioStream();
+    }
+    this.isListening = false;
+    (this.micButton as HTMLElement).classList.remove('active');
     this.setState('idle');
     this.transcript.innerHTML = '';
     this.currentResponse = '';
@@ -625,12 +668,13 @@ class JarvisApp {
   private async onAudio(data: ArrayBuffer): Promise<void> {
     try {
       await this.voice.playAudio(data);
-      // Audio finished playing — now safe to go idle if server already sent idle
-      if (this.state === 'speaking') {
-        this.setState('idle');
-      }
     } catch (e) {
       console.error('[JARVIS] Audio playback error:', e);
+    } finally {
+      // Always return to idle after audio finishes
+      this.isListening = false;
+      (this.micButton as HTMLElement).classList.remove('active');
+      this.setState('idle');
     }
   }
 

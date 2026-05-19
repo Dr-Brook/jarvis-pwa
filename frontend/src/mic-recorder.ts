@@ -14,17 +14,12 @@ export class MicRecorder {
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private isRecording = false;
+  private levelRAF: number | null = null;
 
-  /**
-   * Check if MediaRecorder is available.
-   */
   static isSupported(): boolean {
     return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) && !!window['MediaRecorder'];
   }
 
-  /**
-   * Start recording. Audio chunks are sent via onChunk callback.
-   */
   async start(
     onChunk: (data: ArrayBuffer) => void,
     onLevel: (level: number) => void,
@@ -38,28 +33,36 @@ export class MicRecorder {
     this.onLevel = onLevel;
 
     try {
+      // Stop any existing stream tracks first
+      if (this.stream) {
+        this.stream.getTracks().forEach((track) => track.stop());
+        this.stream = null;
+      }
+
       this.stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
-          // Prefer 16kHz for Whisper
-          sampleRate: 16000,
         },
       });
 
-      // Audio level analyser
-      this.audioContext = new AudioContext({ sampleRate: 16000 });
+      // Reuse AudioContext — don't create new one each time (iOS PWA fix)
+      if (!this.audioContext || this.audioContext.state === 'closed') {
+        this.audioContext = new AudioContext();
+      }
+      // iOS requires resume() on user gesture
+      if (this.audioContext.state === 'suspended') {
+        await this.audioContext.resume();
+      }
+
       const source = this.audioContext.createMediaStreamSource(this.stream);
       this.analyser = this.audioContext.createAnalyser();
       this.analyser.fftSize = 256;
       source.connect(this.analyser);
 
-      // Start level monitoring
       this._monitorLevel();
 
-      // MediaRecorder — send chunks as they arrive
-      // Use webm/opus if available, fallback to whatever is supported
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : MediaRecorder.isTypeSupported('audio/webm')
@@ -78,38 +81,40 @@ export class MicRecorder {
         }
       };
 
-      // Send chunks every 250ms for low-latency streaming
       this.mediaRecorder.start(250);
       this.isRecording = true;
     } catch (e) {
       console.error('[MicRecorder] Mic access denied:', e);
+      this.isRecording = false;
       onError('Microphone access denied');
     }
   }
 
-  /**
-   * Stop recording.
-   */
   stop(): void {
+    this.isRecording = false;
+
+    if (this.levelRAF !== null) {
+      cancelAnimationFrame(this.levelRAF);
+      this.levelRAF = null;
+    }
+
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
-      this.mediaRecorder.stop();
+      try { this.mediaRecorder.stop(); } catch {}
     }
     this.mediaRecorder = null;
 
+    // Release mic stream
     if (this.stream) {
       this.stream.getTracks().forEach((track) => track.stop());
       this.stream = null;
     }
 
-    if (this.audioContext) {
-      this.audioContext.close();
-      this.audioContext = null;
-    }
-
     this.analyser = null;
-    this.isRecording = false;
     this.onChunk = null;
     this.onLevel = null;
+
+    // DO NOT close AudioContext — reuse it for next recording
+    // iOS PWA requires keeping it alive
   }
 
   /**
@@ -130,9 +135,9 @@ export class MicRecorder {
     const check = () => {
       if (!this.isRecording || !this.onLevel) return;
       this.onLevel(this.getLevel());
-      requestAnimationFrame(check);
+      this.levelRAF = requestAnimationFrame(check);
     };
-    requestAnimationFrame(check);
+    this.levelRAF = requestAnimationFrame(check);
   }
 
   get recording(): boolean {

@@ -117,8 +117,15 @@ export class VoicePipeline {
 
   interrupt(): void {
     this.interruptRequested = true;
+    if (this.currentSource) {
+      try { this.currentSource.stop(); } catch {}
+      this.currentSource = null;
+    }
     if (this.audioElement) {
       this.audioElement.pause();
+      try { URL.revokeObjectURL(this.audioElement.src); } catch {}
+      this.audioElement.onended = null;
+      this.audioElement.onerror = null;
       this.audioElement = null;
     }
     this.isPlaying = false;

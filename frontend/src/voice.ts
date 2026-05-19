@@ -50,45 +50,131 @@ export class VoicePipeline {
   }
 
   // ---- Playback (HTML5 Audio — works on all mobile browsers) ----
+  // iOS PWA fix: ONE persistent Audio element, never destroyed.
+  // iOS Safari PWA (standalone mode) only allows play() on Audio elements
+  // that were unlocked during a user gesture. New Audio() loses permission.
+  // By reusing the same element, the gesture permission persists.
+  private audioElement: HTMLAudioElement;
+  private audioUnlocked = false;
+  private currentBlobUrl: string | null = null;
 
-  private audioElement: HTMLAudioElement | null = null;
+  constructor() {
+    // Create persistent Audio element at init time — never destroy it
+    this.audioElement = new Audio();
+    this.audioElement.volume = 1;
+    this.audioElement.preload = 'auto';
+    // Expose for iOS PWA gesture unlock
+    (window as any).__jarvisAudioElement = this.audioElement;
+  }
+
+  /**
+   * Unlock audio on iOS Safari PWA.
+   * MUST be called during a user gesture (click/touch) chain.
+   * Plays a tiny silent sound on the persistent Audio element to register
+   * the gesture permission. After this, the element can play() without
+   * a gesture for the rest of the session.
+   */
+  unlockAudio(): void {
+    if (this.audioUnlocked) return;
+    try {
+      // Create a minimal valid WAV file (8-bit mono, 1 sample, 8000Hz)
+      // 44-byte header + 1 byte of data
+      const header = new ArrayBuffer(44 + 1);
+      const view = new DataView(header);
+      // RIFF header
+      view.setUint32(0, 0x52494646, false); // 'RIFF'
+      view.setUint32(4, 36 + 1, true);        // file size - 8
+      view.setUint32(8, 0x57415645, false); // 'WAVE'
+      // fmt chunk
+      view.setUint32(12, 0x666d7420, false); // 'fmt '
+      view.setUint32(16, 16, true);           // chunk size
+      view.setUint16(20, 1, true);             // PCM format
+      view.setUint16(22, 1, true);             // mono
+      view.setUint32(24, 8000, true);          // sample rate
+      view.setUint32(28, 8000, true);          // byte rate
+      view.setUint16(32, 1, true);              // block align
+      view.setUint16(34, 8, true);              // bits per sample
+      // data chunk
+      view.setUint32(36, 0x64617461, false); // 'data'
+      view.setUint32(40, 1, true);              // data size
+      view.setUint8(44, 128);                   // silence (midpoint for 8-bit)
+
+      const blob = new Blob([header], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      this.audioElement.src = url;
+      this.audioElement.volume = 0.01; // Nearly silent but not 0 (some browsers mute volume=0)
+      const playPromise = this.audioElement.play();
+      if (playPromise) {
+        playPromise.then(() => {
+          this.audioUnlocked = true;
+          console.log('[Voice] Audio element unlocked for iOS PWA');
+          // Pause immediately and reset
+          this.audioElement.pause();
+          this.audioElement.currentTime = 0;
+          URL.revokeObjectURL(url);
+        }).catch((err) => {
+          console.warn('[Voice] Audio unlock play() rejected (may work later on gesture):', err);
+          URL.revokeObjectURL(url);
+        });
+      }
+    } catch (e) {
+      console.warn('[Voice] Audio unlock failed:', e);
+    }
+  }
 
   async playAudio(audioData: ArrayBuffer): Promise<void> {
     this.interruptRequested = false;
 
     try {
       console.log('[Voice] Playing audio, bytes:', audioData.byteLength);
+
+      // Revoke previous blob URL if any
+      if (this.currentBlobUrl) {
+        URL.revokeObjectURL(this.currentBlobUrl);
+        this.currentBlobUrl = null;
+      }
+
       // Convert WAV bytes to a blob URL — universally supported
       const blob = new Blob([audioData], { type: 'audio/wav' });
       const url = URL.createObjectURL(blob);
+      this.currentBlobUrl = url;
 
-      // Stop any current playback
-      if (this.audioElement) {
-        this.audioElement.pause();
-        this.audioElement = null;
+      // Stop any current playback on the PERSISTENT element
+      this.audioElement.pause();
+      this.audioElement.onended = null;
+      this.audioElement.onerror = null;
+
+      // Load new audio into the SAME persistent Audio element
+      this.audioElement.src = url;
+      this.audioElement.volume = this.gainNode?.gain.value ?? 1;
+      this.audioElement.currentTime = 0;
+
+      // Ensure AudioContext is resumed (iOS PWA)
+      if (this.audioContext && this.audioContext.state === 'suspended') {
+        try { await this.audioContext.resume(); } catch {}
       }
 
-      this.audioElement = new Audio(url);
-      this.audioElement.volume = this.gainNode?.gain.value ?? 1;
-
       return new Promise<void>((resolve) => {
-        this.audioElement!.onended = () => {
+        this.audioElement.onended = () => {
           this.isPlaying = false;
-          URL.revokeObjectURL(url);
           resolve();
         };
-        this.audioElement!.onerror = (e) => {
+        this.audioElement.onerror = (e) => {
           console.error('[Voice] Audio element error:', e);
           this.isPlaying = false;
-          URL.revokeObjectURL(url);
           resolve();
         };
-        this.audioElement!.play().catch((err) => {
+
+        this.audioElement.play().then(() => {
+          this.isPlaying = true;
+        }).catch((err) => {
           console.error('[Voice] play() failed:', err);
+          // iOS Safari may reject play() if not unlocked yet
+          // Mark as not unlocked so next user gesture retries
+          this.audioUnlocked = false;
           this.isPlaying = false;
           resolve();
         });
-        this.isPlaying = true;
       });
     } catch (e) {
       console.error('[Voice] Playback error:', e);
@@ -121,12 +207,13 @@ export class VoicePipeline {
       try { this.currentSource.stop(); } catch {}
       this.currentSource = null;
     }
-    if (this.audioElement) {
-      this.audioElement.pause();
-      try { URL.revokeObjectURL(this.audioElement.src); } catch {}
-      this.audioElement.onended = null;
-      this.audioElement.onerror = null;
-      this.audioElement = null;
+    // Don't null out audioElement — it's persistent for iOS PWA
+    this.audioElement.pause();
+    this.audioElement.onended = null;
+    this.audioElement.onerror = null;
+    if (this.currentBlobUrl) {
+      URL.revokeObjectURL(this.currentBlobUrl);
+      this.currentBlobUrl = null;
     }
     this.isPlaying = false;
     this.audioQueue = [];
@@ -206,8 +293,10 @@ export class VoicePipeline {
     this.interrupt();
     this.stopMicCapture();
     this.stopBackendSTT();
+    // DON'T close AudioContext on iOS PWA — it breaks subsequent audio
+    // The AudioContext and persistent Audio element should outlive any single session
     if (this.audioContext) {
-      this.audioContext.close();
+      try { this.audioContext.close(); } catch {}
       this.audioContext = null;
     }
   }

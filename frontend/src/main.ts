@@ -96,6 +96,9 @@ class JarvisApp {
     this.settings = new SettingsManager((settings) => this.onSettingsChange(settings));
     this.orb = new JarvisOrb('orb-container');
     this.voice = new VoicePipeline();
+    // Initialize AudioContext early so iOS PWA can unlock it on first touch
+    // This also sets __jarvisAudioContext for the global unlock handler
+    this.voice.init().catch(() => {});
     this.ws = new WSClient({
       onStateChange: (state, sentiment) => this.onStateChange(state, sentiment),
       onMessage: (msg) => this.onMessage(msg),
@@ -369,20 +372,16 @@ class JarvisApp {
 
   private async unlockAudio(): Promise<void> {
     if (this.audioUnlocked) return;
+    this.audioUnlocked = true; // Mark early to prevent double calls
     try {
-      // Create a silent Audio element and play it to unlock iOS audio
-      const silentBlob = new Blob([new Uint8Array([0,0,0,0])], { type: 'audio/wav' });
-      const silentUrl = URL.createObjectURL(silentBlob);
-      const silentAudio = new Audio(silentUrl);
-      silentAudio.volume = 0;
-      await silentAudio.play();
-      silentAudio.pause();
-      silentAudio.src = '';
-      URL.revokeObjectURL(silentUrl);
-      this.audioUnlocked = true;
-      console.log('[JARVIS] Audio unlocked');
+      // Use the persistent Audio element from VoicePipeline
+      // This is the same element that will play TTS audio later,
+      // so unlocking it preserves gesture permission for iOS PWA
+      this.voice.unlockAudio();
+      console.log('[JARVIS] Audio unlock triggered');
     } catch (e) {
       console.warn('[JARVIS] Audio unlock failed:', e);
+      this.audioUnlocked = false; // Re-allow on next gesture
     }
   }
 
@@ -391,9 +390,9 @@ class JarvisApp {
   private setupUI(): void {
     // Mic button — tap to dictate
     this.micButton.addEventListener('click', () => {
-      // Unlock audio on iOS Safari PWA
+      // Unlock audio on iOS Safari PWA — MUST happen during user gesture
       this.unlockAudio();
-      // Unlock AudioContext on user gesture (iOS Safari PWA)
+      // Unlock AudioContext on user gesture (iOS Safari PWA requires this)
       if (this.voice['audioContext']?.state === 'suspended') {
         this.voice['audioContext'].resume();
       }
@@ -897,11 +896,29 @@ window.addEventListener('appinstalled', () => {
 
 // ===== iOS PWA: AudioContext Unlock =====
 // Resume AudioContext on first user touch (required for iOS PWA)
+// Also unlock the persistent Audio element for gesture permission
 function unlockAudioContext(): void {
   const unlock = () => {
     const ctx = (window as any).__jarvisAudioContext;
     if (ctx && ctx.state === 'suspended') {
       ctx.resume();
+    }
+    // Also unlock the persistent Audio element if available
+    const audioEl = (window as any).__jarvisAudioElement as HTMLAudioElement | undefined;
+    if (audioEl && audioEl.paused) {
+      // Play a silent source to register the gesture
+      const silentBlob = new Blob([new Uint8Array([0,0,0,0,0,0,0,0])], { type: 'audio/wav' });
+      const silentUrl = URL.createObjectURL(silentBlob);
+      audioEl.src = silentUrl;
+      audioEl.volume = 0.01;
+      audioEl.play().then(() => {
+        console.log('[JARVIS] Audio element unlocked via first touch');
+        audioEl.pause();
+        audioEl.currentTime = 0;
+        URL.revokeObjectURL(silentUrl);
+      }).catch(() => {
+        URL.revokeObjectURL(silentUrl);
+      });
     }
     // Remove listeners after first interaction
     document.removeEventListener('touchstart', unlock);

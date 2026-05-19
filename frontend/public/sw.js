@@ -51,6 +51,12 @@ self.addEventListener('fetch', (event) => {
   // Skip non-GET requests
   if (request.method !== 'GET') return;
 
+  // Skip blob URLs — they're memory-only and should never be cached
+  // iOS PWA: caching blob URLs breaks audio playback
+  if (url.protocol === 'blob:') {
+    return;
+  }
+
   // API calls: network-first
   if (url.pathname.startsWith('/ws') ||
       url.pathname.startsWith('/weather') ||
